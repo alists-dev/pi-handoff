@@ -339,34 +339,9 @@ export default function (pi: ExtensionAPI) {
 	let pendingHandoff: { prompt: string; parentSession: string | undefined } | null = null;
 	let handoffTimestamp: number | null = null;
 
-	// -- State for command path (full ctx.newSession() reset) -----------------
-	// Command path uses ctx.newSession() which fires session_switch properly.
-	// Store prompt keyed by parent session for the session_switch handler.
-	const pendingHandoffText = new Map<string, string>();
-
 	// -- Collapsed file marker expansion state --------------------------------
 	// Stores marker→XML mappings so the input hook can expand them on submit.
 	let activeFileMarkers: FileMarkerStore = new Map();
-
-	// ── session_switch ──────────────────────────────────────────────────────
-	// Set editor text for command-path handoffs + clear context filter.
-	pi.on("session_switch", async (event, ctx) => {
-		// Any proper session switch clears the context filter
-		handoffTimestamp = null;
-
-		if (event.reason !== "new" || !ctx.hasUI) return;
-
-		const header = ctx.sessionManager.getHeader();
-		const parentSession = header?.parentSession;
-		if (!parentSession) return;
-
-		const text = pendingHandoffText.get(parentSession);
-		if (text) {
-			ctx.ui.setEditorText(text);
-			ctx.ui.notify("Handoff ready — edit if needed, press Enter to send", "info");
-			pendingHandoffText.delete(parentSession);
-		}
-	});
 
 	// ── context filter ──────────────────────────────────────────────────────
 	// After a raw sessionManager.newSession() (tool/hook path), old messages
@@ -538,22 +513,21 @@ export default function (pi: ExtensionAPI) {
 			// Wrap with parent session reference + session-query skill
 			prompt = wrapWithParentSession(prompt, currentSessionFile ?? null);
 
-			if (currentSessionFile) {
-				pendingHandoffText.set(currentSessionFile, prompt);
-			}
-			// Stage markers — they'll be activated in session_switch after editor text is set
-			const pendingMarkers = fileOps?.expansions;
+			// Session replacement tears down this extension instance, so in-memory
+			// marker state cannot reach the replacement session. Expand markers now.
+			if (fileOps) prompt = expandFileMarkers(prompt, fileOps.expansions);
 
-			const sessionResult = await ctx.newSession({ parentSession: currentSessionFile ?? undefined });
+			const sessionResult = await ctx.newSession({
+				parentSession: currentSessionFile ?? undefined,
+				withSession: async (replacementCtx) => {
+					replacementCtx.ui.setEditorText(prompt);
+					replacementCtx.ui.notify("Handoff ready — edit if needed, press Enter to send", "info");
+				},
+			});
 
 			if (sessionResult.cancelled) {
-				if (currentSessionFile) pendingHandoffText.delete(currentSessionFile);
 				ctx.ui.notify("New session cancelled.", "info");
-				return;
 			}
-
-			// Activate markers for the new session's input hook
-			if (pendingMarkers) activeFileMarkers = pendingMarkers;
 		},
 	});
 

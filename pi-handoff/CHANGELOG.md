@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.2] - 2026-12-07
+### Fixed
+- Populate the handoff prompt through Pi's replacement-session `withSession` context.
+- Expand command-path file markers before session replacement so file context is preserved.
+
 ## [1.3.1] - 2026-03-30
 ### Fixed
 - Updated to `getApiKeyAndHeaders()` API (pi-coding-agent 0.64.0 compatibility — `getApiKey` was removed).

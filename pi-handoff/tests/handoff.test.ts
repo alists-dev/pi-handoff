@@ -198,7 +198,7 @@ describe("Handoff extension", () => {
 		it("registers all expected handlers, commands, and tools", () => {
 			const { extension } = loadExtension();
 
-			expect(extension.handlers.has("session_switch")).toBe(true);
+			expect(extension.handlers.has("session_switch")).toBe(false);
 			expect(extension.handlers.has("context")).toBe(true);
 			expect(extension.handlers.has("input")).toBe(true);
 			expect(extension.handlers.has("agent_end")).toBe(true);
@@ -210,14 +210,13 @@ describe("Handoff extension", () => {
 	});
 
 	// ── /handoff command flow ───────────────────────────────────────────────
-	// Generate prompt → newSession → session_switch → editor text set
+	// Generate prompt → newSession with replacement context → editor text set
 
 	describe("/handoff command flow", () => {
 		it("generates prompt, creates new session, and sets editor text", async () => {
 			const { extension } = loadExtension();
 
 			const sessionManager = SessionManager.create(tempDir);
-			const originalSessionFile = sessionManager.getSessionFile();
 
 			// Track what lands in the editor
 			let editorText = "";
@@ -246,16 +245,8 @@ describe("Handoff extension", () => {
 				// Command context methods
 				waitForIdle: async () => {},
 				newSession: mock(async (opts?: any) => {
-					// Actually create the new session via real SessionManager
-					sessionManager.newSession(opts);
-					// Fire session_switch handlers with real state
-					const switchHandlers = extension.handlers.get("session_switch") ?? [];
-					for (const h of switchHandlers) {
-						await h(
-							{ type: "session_switch", reason: "new", previousSessionFile: originalSessionFile },
-							{ ...ctx, sessionManager },
-						);
-					}
+					sessionManager.newSession({ parentSession: opts?.parentSession });
+					await opts?.withSession?.({ ...ctx, sessionManager, ui });
 					return { cancelled: false };
 				}),
 				fork: async () => ({ cancelled: false }),
@@ -969,56 +960,6 @@ describe("Handoff extension", () => {
 			expect(filterResult.messages[0].content).toBe("new prompt");
 		});
 
-		it("context filter is cleared on proper session_switch", async () => {
-			const { extension } = loadExtension();
-			const sessionManager = SessionManager.create(tempDir);
-
-			const ui = createMockUI({
-				select: mock(async () => "Handoff to new session"),
-				custom: mock(async () => ({ type: "prompt", text: "## Summary" })),
-			});
-
-			const ctx: any = {
-				hasUI: true,
-				model: { id: "test" },
-				sessionManager,
-				modelRegistry: { getApiKey: async () => "key" },
-				ui,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => ({ tokens: 180000, contextWindow: 200000, percent: 90 }),
-				compact: () => {},
-				getSystemPrompt: () => "",
-			};
-
-			// Fire compact hook to set handoffTimestamp
-			await extension.handlers.get("session_before_compact")![0](
-				{
-					type: "session_before_compact",
-					preparation: { messagesToSummarize: [], previousSummary: undefined, turnPrefixMessages: [], isSplitTurn: false, tokensBefore: 0, firstKeptEntryId: "x", fileOps: { read: new Set(), edited: new Set() }, settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 } },
-					branchEntries: [],
-					signal: new AbortController().signal,
-				},
-				ctx,
-			);
-
-			// Fire session_switch (simulates user doing /new later)
-			await extension.handlers.get("session_switch")![0](
-				{ type: "session_switch", reason: "new", previousSessionFile: undefined },
-				ctx,
-			);
-
-			// Now context filter should be cleared
-			const contextResult = await extension.handlers.get("context")![0](
-				{ type: "context", messages: [{ role: "user", content: "x", timestamp: 0 }] },
-				ctx,
-			);
-
-			// No filtering — returns undefined (pass through)
-			expect(contextResult).toBeUndefined();
-		});
 	});
 
 	// ── Collapsed file markers ──────────────────────────────────────────────
@@ -1072,14 +1013,8 @@ describe("Handoff extension", () => {
 				getSystemPrompt: () => "",
 				waitForIdle: async () => {},
 				newSession: mock(async (opts?: any) => {
-					sessionManager.newSession(opts);
-					const switchHandlers = extension.handlers.get("session_switch") ?? [];
-					for (const h of switchHandlers) {
-						await h(
-							{ type: "session_switch", reason: "new", previousSessionFile: "old" },
-							{ ...ctx, sessionManager },
-						);
-					}
+					sessionManager.newSession({ parentSession: opts?.parentSession });
+					await opts?.withSession?.({ ...ctx, sessionManager, ui });
 					return { cancelled: false };
 				}),
 				fork: async () => ({ cancelled: false }),
@@ -1090,32 +1025,16 @@ describe("Handoff extension", () => {
 
 			await extension.commands.get("handoff")!.handler("fix auth", ctx);
 
-			// Editor shows collapsed markers, not raw file lists
-			expect(editorText).toContain("[+2 read filenames]");
-			expect(editorText).toContain("[+2 modified filenames]");
-			expect(editorText).not.toContain("<read-files>");
-			expect(editorText).not.toContain("<modified-files>");
-			expect(editorText).not.toContain("src/db.ts");
-
-			// Now simulate the user pressing Enter — input hook expands markers
-			const inputHandlers = extension.handlers.get("input")!;
-			const inputResult = await inputHandlers[0](
-				{ type: "input", text: editorText, source: "editor" },
-				ctx,
-			);
-
-			// Input was transformed with expanded file lists
-			expect(inputResult).toBeDefined();
-			expect(inputResult.action).toBe("transform");
-			expect(inputResult.text).toContain("<read-files>");
-			expect(inputResult.text).toContain("src/db.ts");
-			expect(inputResult.text).toContain("src/utils.ts");
-			expect(inputResult.text).toContain("<modified-files>");
-			expect(inputResult.text).toContain("src/auth.ts");
-			expect(inputResult.text).toContain("src/new-file.ts");
-			// Markers are gone in the expanded text
-			expect(inputResult.text).not.toContain("read filenames]");
-			expect(inputResult.text).not.toContain("modified filenames]");
+			// Command handoff expands markers before replacement because extension
+			// state does not survive session replacement.
+			expect(editorText).toContain("<read-files>");
+			expect(editorText).toContain("src/db.ts");
+			expect(editorText).toContain("src/utils.ts");
+			expect(editorText).toContain("<modified-files>");
+			expect(editorText).toContain("src/auth.ts");
+			expect(editorText).toContain("src/new-file.ts");
+			expect(editorText).not.toContain("read filenames]");
+			expect(editorText).not.toContain("modified filenames]");
 		});
 
 		it("input hook is no-op when no markers are active", async () => {
@@ -1136,138 +1055,89 @@ describe("Handoff extension", () => {
 			expect(result).toBeUndefined();
 		});
 
-		it("markers are single-use — cleared after first expansion", async () => {
+		it("compact handoff markers expand only once", async () => {
 			const { extension } = loadExtension();
 			const sessionManager = SessionManager.create(tempDir);
-			const { userMsg } = makeMessages();
-
-			sessionManager.appendMessage(userMsg("read stuff"));
-			sessionManager.appendMessage({
-				role: "assistant" as const,
+			let editorText = "";
+			const ui = createMockUI({
+				select: mock(async () => "Handoff to new session"),
+				custom: mock(async () => ({ type: "prompt", text: "## Goal\nContinue" })),
+				setEditorText: mock((text: string) => { editorText = text; }),
+			});
+			const ctx: any = {
+				hasUI: true,
+				model: { id: "test" },
+				sessionManager,
+				modelRegistry: { getApiKey: async () => "key" },
+				ui,
+				getContextUsage: () => ({ percent: 90 }),
+			};
+			const assistantMessage = {
+				role: "assistant",
 				content: [
 					{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.ts" } },
 					{ type: "toolCall", id: "tc2", name: "read", arguments: { path: "b.ts" } },
 				],
-				api: "anthropic-messages" as const,
-				provider: "anthropic",
-				model: "test",
-				usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-				stopReason: "stop" as const,
 				timestamp: Date.now(),
-			});
-
-			const ui = createMockUI({
-				custom: mock(async () => ({ type: "prompt", text: "## Goal\nStuff" })),
-				setEditorText: mock(() => {}),
-			});
-
-			const ctx: any = {
-				hasUI: true,
-				model: { id: "test-model", contextWindow: 200000 },
-				sessionManager,
-				modelRegistry: { getApiKey: async () => "key" },
-				ui,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => null,
-				compact: () => {},
-				getSystemPrompt: () => "",
-				waitForIdle: async () => {},
-				newSession: mock(async (opts?: any) => {
-					sessionManager.newSession(opts);
-					const switchHandlers = extension.handlers.get("session_switch") ?? [];
-					for (const h of switchHandlers) {
-						await h({ type: "session_switch", reason: "new" }, { ...ctx, sessionManager });
-					}
-					return { cancelled: false };
-				}),
-				fork: async () => ({ cancelled: false }),
-				navigateTree: async () => ({ cancelled: false }),
-				switchSession: async () => ({ cancelled: false }),
-				reload: async () => {},
 			};
 
-			await extension.commands.get("handoff")!.handler("stuff", ctx);
-
-			const inputHandlers = extension.handlers.get("input")!;
-
-			// First call expands
-			const first = await inputHandlers[0](
-				{ type: "input", text: "[+2 read filenames]", source: "editor" },
+			await extension.handlers.get("session_before_compact")![0](
+				{
+					type: "session_before_compact",
+					preparation: { messagesToSummarize: [assistantMessage] },
+					branchEntries: [],
+					signal: new AbortController().signal,
+				},
 				ctx,
 			);
-			expect(first).toBeDefined();
-			expect(first.action).toBe("transform");
 
-			// Second call — markers cleared, no-op
-			const second = await inputHandlers[0](
-				{ type: "input", text: "[+2 read filenames]", source: "editor" },
-				ctx,
-			);
+			expect(editorText).toContain("[+2 read filenames]");
+			const inputHandler = extension.handlers.get("input")![0];
+			const first = await inputHandler({ type: "input", text: editorText, source: "editor" }, ctx);
+			expect(first?.text).toContain("<read-files>");
+			expect(first?.text).toContain("a.ts");
+			const second = await inputHandler({ type: "input", text: editorText, source: "editor" }, ctx);
 			expect(second).toBeUndefined();
 		});
 
-		it("singular 'file' for single-file lists", async () => {
+		it("uses singular marker for one modified file", async () => {
 			const { extension } = loadExtension();
 			const sessionManager = SessionManager.create(tempDir);
-			const { userMsg } = makeMessages();
-
-			sessionManager.appendMessage(userMsg("edit one file"));
-			sessionManager.appendMessage({
-				role: "assistant" as const,
-				content: [
-					{ type: "toolCall", id: "tc1", name: "edit", arguments: { path: "src/index.ts", oldText: "x", newText: "y" } },
-				],
-				api: "anthropic-messages" as const,
-				provider: "anthropic",
-				model: "test",
-				usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-				stopReason: "stop" as const,
-				timestamp: Date.now(),
-			});
-
 			let editorText = "";
 			const ui = createMockUI({
-				custom: mock(async () => ({ type: "prompt", text: "## Goal\nEdit" })),
+				select: mock(async () => "Handoff to new session"),
+				custom: mock(async () => ({ type: "prompt", text: "## Goal\nContinue" })),
 				setEditorText: mock((text: string) => { editorText = text; }),
 			});
-
 			const ctx: any = {
 				hasUI: true,
-				model: { id: "test-model", contextWindow: 200000 },
+				model: { id: "test" },
 				sessionManager,
 				modelRegistry: { getApiKey: async () => "key" },
 				ui,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => null,
-				compact: () => {},
-				getSystemPrompt: () => "",
-				waitForIdle: async () => {},
-				newSession: mock(async (opts?: any) => {
-					sessionManager.newSession(opts);
-					const switchHandlers = extension.handlers.get("session_switch") ?? [];
-					for (const h of switchHandlers) {
-						await h({ type: "session_switch", reason: "new" }, { ...ctx, sessionManager });
-					}
-					return { cancelled: false };
-				}),
-				fork: async () => ({ cancelled: false }),
-				navigateTree: async () => ({ cancelled: false }),
-				switchSession: async () => ({ cancelled: false }),
-				reload: async () => {},
+				getContextUsage: () => ({ percent: 90 }),
 			};
 
-			await extension.commands.get("handoff")!.handler("edit", ctx);
+			await extension.handlers.get("session_before_compact")![0](
+				{
+					type: "session_before_compact",
+					preparation: {
+						messagesToSummarize: [{
+							role: "assistant",
+							content: [{ type: "toolCall", id: "tc1", name: "edit", arguments: { path: "index.ts" } }],
+							timestamp: Date.now(),
+						}],
+					},
+					branchEntries: [],
+					signal: new AbortController().signal,
+				},
+				ctx,
+			);
 
-			// Singular "file" not "files"
 			expect(editorText).toContain("[+1 modified filename]");
-			expect(editorText).not.toContain("read filename"); // no read-only files
+			expect(editorText).not.toContain("read filename");
 		});
+
 	});
 });
 
@@ -1330,14 +1200,8 @@ describe("Ancestry chain in handoff prompt", () => {
 			getSystemPrompt: () => "",
 			waitForIdle: async () => {},
 			newSession: mock(async (opts?: any) => {
-				currentSession.newSession(opts);
-				const switchHandlers = extension.handlers.get("session_switch") ?? [];
-				for (const h of switchHandlers) {
-					await h(
-						{ type: "session_switch", reason: "new", previousSessionFile: parentFile },
-						{ ...ctx, sessionManager: currentSession },
-					);
-				}
+				currentSession.newSession({ parentSession: opts?.parentSession });
+				await opts?.withSession?.({ ...ctx, sessionManager: currentSession, ui });
 				return { cancelled: false };
 			}),
 			fork: async () => ({ cancelled: false }),
@@ -1394,14 +1258,8 @@ describe("Ancestry chain in handoff prompt", () => {
 			getSystemPrompt: () => "",
 			waitForIdle: async () => {},
 			newSession: mock(async (opts?: any) => {
-				currentSession.newSession(opts);
-				const switchHandlers = extension.handlers.get("session_switch") ?? [];
-				for (const h of switchHandlers) {
-					await h(
-						{ type: "session_switch", reason: "new", previousSessionFile: currentSessionFile },
-						{ ...ctx, sessionManager: currentSession },
-					);
-				}
+				currentSession.newSession({ parentSession: opts?.parentSession });
+				await opts?.withSession?.({ ...ctx, sessionManager: currentSession, ui });
 				return { cancelled: false };
 			}),
 			fork: async () => ({ cancelled: false }),
