@@ -203,7 +203,7 @@ describe("Handoff extension", () => {
 			expect(extension.handlers.has("input")).toBe(true);
 			expect(extension.handlers.has("agent_end")).toBe(true);
 			expect(extension.handlers.has("before_agent_start")).toBe(true);
-			expect(extension.handlers.has("session_before_compact")).toBe(true);
+			expect(extension.handlers.has("session_before_compact")).toBe(false);
 			expect(extension.commands.has("handoff")).toBe(true);
 			expect(extension.tools.has("handoff")).toBe(true);
 		});
@@ -509,262 +509,6 @@ describe("Handoff extension", () => {
 		});
 	});
 
-	// ── Compact hook flow ───────────────────────────────────────────────────
-	// User selects handoff → prompt generated → raw sessionManager.newSession()
-	// → editor text set → compaction cancelled
-
-	describe("compact hook flow", () => {
-		it("generates prompt, switches session, sets editor, cancels compaction", async () => {
-			const { extension } = loadExtension();
-			const sessionManager = SessionManager.create(tempDir);
-
-			let editorText = "";
-			const ui = createMockUI({
-				select: mock(async () => "Handoff to new session"),
-				custom: mock(async () => ({ type: "prompt", text: "## Context\nWorking on tests.\n\n## Task\nContinue" })),
-				setEditorText: mock((text: string) => {
-					editorText = text;
-				}),
-			});
-
-			const ctx: any = {
-				hasUI: true,
-				model: { id: "test-model" },
-				sessionManager,
-				modelRegistry: { getApiKey: async () => "key" },
-				ui,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => ({ tokens: 180000, contextWindow: 200000, percent: 90 }),
-				compact: () => {},
-				getSystemPrompt: () => "",
-			};
-
-			const originalSessionFile = sessionManager.getSessionFile();
-
-			const event = {
-				type: "session_before_compact",
-				preparation: {
-					messagesToSummarize: [
-						{ role: "user", content: "Build me auth", timestamp: Date.now() },
-						{
-							role: "assistant",
-							content: [{ type: "text", text: "Sure" }],
-							timestamp: Date.now(),
-						},
-					],
-					previousSummary: undefined,
-					turnPrefixMessages: [],
-					isSplitTurn: false,
-					tokensBefore: 180000,
-					firstKeptEntryId: "x",
-					fileOps: { read: new Set(), edited: new Set() },
-					settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
-				},
-				branchEntries: [],
-				signal: new AbortController().signal,
-			};
-
-			const handlers = extension.handlers.get("session_before_compact")!;
-			const result = await handlers[0](event, ctx);
-
-			// Compaction was cancelled
-			expect(result).toEqual({ cancel: true });
-
-			// Session file changed (raw newSession was called)
-			expect(sessionManager.getSessionFile()).not.toBe(originalSessionFile);
-
-			// Editor has the generated prompt
-			expect(editorText.length).toBeGreaterThan(0);
-			expect(editorText).toContain("Context");
-
-			// Notification shown
-			expect(ui.notify).toHaveBeenCalled();
-		});
-
-		it("falls back to compaction when user selects Compact context", async () => {
-			const { extension } = loadExtension();
-			const sessionManager = SessionManager.create(tempDir);
-
-			const ui = createMockUI({
-				select: mock(async () => "Compact context"),
-			});
-
-			const ctx: any = {
-				hasUI: true,
-				model: { id: "test" },
-				sessionManager,
-				modelRegistry: { getApiKey: async () => "key" },
-				ui,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => ({ tokens: 180000, contextWindow: 200000, percent: 90 }),
-				compact: () => {},
-				getSystemPrompt: () => "",
-			};
-
-			const result = await extension.handlers.get("session_before_compact")![0](
-				{
-					type: "session_before_compact",
-					preparation: { messagesToSummarize: [], previousSummary: undefined, turnPrefixMessages: [], isSplitTurn: false, tokensBefore: 0, firstKeptEntryId: "x", fileOps: { read: new Set(), edited: new Set() }, settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 } },
-					branchEntries: [],
-					signal: new AbortController().signal,
-				},
-				ctx,
-			);
-
-			// Returns undefined = proceed with compaction
-			expect(result).toBeUndefined();
-		});
-
-		it("falls back to compaction when prompt generation is cancelled", async () => {
-			const { extension } = loadExtension();
-			const sessionManager = SessionManager.create(tempDir);
-
-			const ui = createMockUI({
-				select: mock(async () => "Handoff to new session"),
-				custom: mock(async () => null), // user pressed Escape
-			});
-
-			const ctx: any = {
-				hasUI: true,
-				model: { id: "test" },
-				sessionManager,
-				modelRegistry: { getApiKey: async () => "key" },
-				ui,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => ({ tokens: 180000, contextWindow: 200000, percent: 90 }),
-				compact: () => {},
-				getSystemPrompt: () => "",
-			};
-
-			const originalSessionFile = sessionManager.getSessionFile();
-
-			const result = await extension.handlers.get("session_before_compact")![0](
-				{
-					type: "session_before_compact",
-					preparation: { messagesToSummarize: [], previousSummary: undefined, turnPrefixMessages: [], isSplitTurn: false, tokensBefore: 0, firstKeptEntryId: "x", fileOps: { read: new Set(), edited: new Set() }, settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 } },
-					branchEntries: [],
-					signal: new AbortController().signal,
-				},
-				ctx,
-			);
-
-			// Falls back to compaction (returns undefined)
-			expect(result).toBeUndefined();
-			// Session did NOT change
-			expect(sessionManager.getSessionFile()).toBe(originalSessionFile);
-			// Warning shown
-			expect(ui.notify).toHaveBeenCalled();
-		});
-
-		it("falls back to compaction when LLM returns context_length_exceeded", async () => {
-			const { extension } = loadExtension();
-			const sessionManager = SessionManager.create(tempDir);
-
-			const ui = createMockUI({
-				select: mock(async () => "Handoff to new session"),
-				custom: mock(async () => ({
-					type: "error",
-					message: 'Codex error: {"type":"error","error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}',
-				})),
-			});
-
-			const ctx: any = {
-				hasUI: true,
-				model: { id: "test" },
-				sessionManager,
-				modelRegistry: { getApiKey: async () => "key" },
-				ui,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => ({ tokens: 180000, contextWindow: 200000, percent: 90 }),
-				compact: () => {},
-				getSystemPrompt: () => "",
-			};
-
-			const originalSessionFile = sessionManager.getSessionFile();
-
-			const result = await extension.handlers.get("session_before_compact")![0](
-				{
-					type: "session_before_compact",
-					preparation: { messagesToSummarize: [{ role: "user", content: "big msg", timestamp: Date.now() }], previousSummary: undefined, turnPrefixMessages: [], isSplitTurn: false, tokensBefore: 180000, firstKeptEntryId: "x", fileOps: { read: new Set(), edited: new Set() }, settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 } },
-					branchEntries: [],
-					signal: new AbortController().signal,
-				},
-				ctx,
-			);
-
-			// Falls back to compaction (returns undefined)
-			expect(result).toBeUndefined();
-			// Session did NOT change
-			expect(sessionManager.getSessionFile()).toBe(originalSessionFile);
-			// Warning notification with failure message
-			expect(ui.notify).toHaveBeenCalled();
-			const notifyCall = (ui.notify as any).mock.calls[0];
-			expect(notifyCall[0]).toContain("Handoff failed");
-			expect(notifyCall[0]).toContain("context_length_exceeded");
-			expect(notifyCall[0]).toContain("Compacting instead");
-			expect(notifyCall[1]).toBe("warning");
-		});
-
-		it("falls back to compaction when prompt generation throws", async () => {
-			const { extension } = loadExtension();
-			const sessionManager = SessionManager.create(tempDir);
-
-			const ui = createMockUI({
-				select: mock(async () => "Handoff to new session"),
-				custom: mock(async () => ({ type: "error", message: "API request failed: 529 overloaded" })),
-			});
-
-			const ctx: any = {
-				hasUI: true,
-				model: { id: "test" },
-				sessionManager,
-				modelRegistry: { getApiKey: async () => "key" },
-				ui,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => ({ tokens: 180000, contextWindow: 200000, percent: 90 }),
-				compact: () => {},
-				getSystemPrompt: () => "",
-			};
-
-			const originalSessionFile = sessionManager.getSessionFile();
-
-			const result = await extension.handlers.get("session_before_compact")![0](
-				{
-					type: "session_before_compact",
-					preparation: { messagesToSummarize: [{ role: "user", content: "msg", timestamp: Date.now() }], previousSummary: undefined, turnPrefixMessages: [], isSplitTurn: false, tokensBefore: 180000, firstKeptEntryId: "x", fileOps: { read: new Set(), edited: new Set() }, settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 } },
-					branchEntries: [],
-					signal: new AbortController().signal,
-				},
-				ctx,
-			);
-
-			// Falls back to compaction
-			expect(result).toBeUndefined();
-			expect(sessionManager.getSessionFile()).toBe(originalSessionFile);
-			expect(ui.notify).toHaveBeenCalled();
-			const notifyCall = (ui.notify as any).mock.calls[0];
-			expect(notifyCall[0]).toContain("Handoff failed");
-			expect(notifyCall[0]).toContain("overloaded");
-			expect(notifyCall[0]).toContain("Compacting instead");
-			expect(notifyCall[1]).toBe("warning");
-		});
-	});
-
 	// ── Tool → agent_end flow ───────────────────────────────────────────────
 	// Tool stores pending → agent_end fires → raw newSession → editor set
 
@@ -909,12 +653,14 @@ describe("Handoff extension", () => {
 	// After raw newSession, old messages are filtered by timestamp
 
 	describe("context filter after raw session switch", () => {
-		it("filters old messages after compact-hook handoff", async () => {
+		it("filters old messages after tool-initiated handoff", async () => {
 			const { extension } = loadExtension();
 			const sessionManager = SessionManager.create(tempDir);
+			const { userMsg, assistantMsg } = makeMessages();
+			sessionManager.appendMessage(userMsg("old msg"));
+			sessionManager.appendMessage(assistantMsg("old reply"));
 
 			const ui = createMockUI({
-				select: mock(async () => "Handoff to new session"),
 				custom: mock(async () => ({ type: "prompt", text: "## Summary\nDone." })),
 			});
 
@@ -933,16 +679,10 @@ describe("Handoff extension", () => {
 				getSystemPrompt: () => "",
 			};
 
-			// Fire compact hook (sets handoffTimestamp + calls raw newSession)
-			await extension.handlers.get("session_before_compact")![0](
-				{
-					type: "session_before_compact",
-					preparation: { messagesToSummarize: [{ role: "user", content: "old msg", timestamp: Date.now() - 10000 }], previousSummary: undefined, turnPrefixMessages: [], isSplitTurn: false, tokensBefore: 0, firstKeptEntryId: "x", fileOps: { read: new Set(), edited: new Set() }, settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 } },
-					branchEntries: [],
-					signal: new AbortController().signal,
-				},
-				ctx,
-			);
+			// Execute tool + fire agent_end (sets handoffTimestamp + calls raw newSession)
+			const toolDef = extension.tools.get("handoff")!.definition;
+			await toolDef.execute("tc1", { goal: "continue" }, undefined, undefined, ctx);
+			await extension.handlers.get("agent_end")![0]({ type: "agent_end", messages: [] }, ctx);
 
 			// Now fire context event with old + new messages
 			const contextHandlers = extension.handlers.get("context")!;
@@ -1053,89 +793,6 @@ describe("Handoff extension", () => {
 
 			// No transformation — returns undefined (pass through)
 			expect(result).toBeUndefined();
-		});
-
-		it("compact handoff markers expand only once", async () => {
-			const { extension } = loadExtension();
-			const sessionManager = SessionManager.create(tempDir);
-			let editorText = "";
-			const ui = createMockUI({
-				select: mock(async () => "Handoff to new session"),
-				custom: mock(async () => ({ type: "prompt", text: "## Goal\nContinue" })),
-				setEditorText: mock((text: string) => { editorText = text; }),
-			});
-			const ctx: any = {
-				hasUI: true,
-				model: { id: "test" },
-				sessionManager,
-				modelRegistry: { getApiKey: async () => "key" },
-				ui,
-				getContextUsage: () => ({ percent: 90 }),
-			};
-			const assistantMessage = {
-				role: "assistant",
-				content: [
-					{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.ts" } },
-					{ type: "toolCall", id: "tc2", name: "read", arguments: { path: "b.ts" } },
-				],
-				timestamp: Date.now(),
-			};
-
-			await extension.handlers.get("session_before_compact")![0](
-				{
-					type: "session_before_compact",
-					preparation: { messagesToSummarize: [assistantMessage] },
-					branchEntries: [],
-					signal: new AbortController().signal,
-				},
-				ctx,
-			);
-
-			expect(editorText).toContain("[+2 read filenames]");
-			const inputHandler = extension.handlers.get("input")![0];
-			const first = await inputHandler({ type: "input", text: editorText, source: "editor" }, ctx);
-			expect(first?.text).toContain("<read-files>");
-			expect(first?.text).toContain("a.ts");
-			const second = await inputHandler({ type: "input", text: editorText, source: "editor" }, ctx);
-			expect(second).toBeUndefined();
-		});
-
-		it("uses singular marker for one modified file", async () => {
-			const { extension } = loadExtension();
-			const sessionManager = SessionManager.create(tempDir);
-			let editorText = "";
-			const ui = createMockUI({
-				select: mock(async () => "Handoff to new session"),
-				custom: mock(async () => ({ type: "prompt", text: "## Goal\nContinue" })),
-				setEditorText: mock((text: string) => { editorText = text; }),
-			});
-			const ctx: any = {
-				hasUI: true,
-				model: { id: "test" },
-				sessionManager,
-				modelRegistry: { getApiKey: async () => "key" },
-				ui,
-				getContextUsage: () => ({ percent: 90 }),
-			};
-
-			await extension.handlers.get("session_before_compact")![0](
-				{
-					type: "session_before_compact",
-					preparation: {
-						messagesToSummarize: [{
-							role: "assistant",
-							content: [{ type: "toolCall", id: "tc1", name: "edit", arguments: { path: "index.ts" } }],
-							timestamp: Date.now(),
-						}],
-					},
-					branchEntries: [],
-					signal: new AbortController().signal,
-				},
-				ctx,
-			);
-
-			expect(editorText).toContain("[+1 modified filename]");
-			expect(editorText).not.toContain("read filename");
 		});
 
 	});

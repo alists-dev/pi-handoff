@@ -7,7 +7,6 @@
  * Entry points:
  *   /handoff <goal>           — user-initiated command
  *   handoff tool              — agent-initiated (deferred to agent_end)
- *   session_before_compact    — offered when context is full (deferred via raw sessionManager)
  *
  * The generated prompt always lands in the editor of the new session for review.
  * User presses Enter to send it.
@@ -398,77 +397,6 @@ export default function (pi: ExtensionAPI) {
 	// ── before_agent_start: system prompt hint ──────────────────────────────
 	pi.on("before_agent_start", async (event, _ctx) => {
 		return { systemPrompt: event.systemPrompt + HANDOFF_SYSTEM_HINT };
-	});
-
-	// ── session_before_compact: offer handoff ───────────────────────────────
-	pi.on("session_before_compact", async (event, ctx) => {
-		if (!ctx.hasUI || !ctx.model) return;
-
-		const usage = ctx.getContextUsage();
-		const pctStr = usage?.percent != null ? `${Math.round(usage.percent)}%` : "high";
-
-		const choice = await ctx.ui.select(
-			`Context is ${pctStr} full. What would you like to do?`,
-			["Handoff to new session", "Compact context", "Continue without either"],
-		);
-
-		if (choice === "Compact context" || choice === undefined) return;
-		if (choice === "Continue without either") return { cancel: true };
-
-		// Build context from preparation data
-		const { preparation } = event;
-		const conversationText = serializeConversation(
-			convertToLlm(preparation.messagesToSummarize),
-		);
-
-		let contextForHandoff = "";
-		if (preparation.previousSummary) {
-			contextForHandoff += `## Previous Context\n\n${preparation.previousSummary}\n\n`;
-		}
-		contextForHandoff += `## Recent Conversation\n\n${conversationText}`;
-
-		// Generate handoff prompt
-		const handoffResult = await generateHandoffPrompt(contextForHandoff, "Continue current work", ctx);
-
-		if (!handoffResult) {
-			ctx.ui.notify("Handoff cancelled. Compacting instead.", "warning");
-			return;
-		}
-		if (handoffResult.type === "error") {
-			ctx.ui.notify(`Handoff failed: ${handoffResult.message}. Compacting instead.`, "warning");
-			return;
-		}
-
-		// Build collapsed file markers from the messages being summarized
-		const fileOps = buildFileOperations(preparation.messagesToSummarize);
-		let prompt = fileOps
-			? `${handoffResult.text}\n\n${fileOps.markers}`
-			: handoffResult.text;
-
-		// Switch session via raw sessionManager (safe — no agent loop running)
-		const currentSessionFile = ctx.sessionManager.getSessionFile();
-
-		// Wrap with parent session reference + session-query skill
-		prompt = wrapWithParentSession(prompt, currentSessionFile ?? null);
-
-		try {
-			handoffTimestamp = Date.now();
-			(ctx.sessionManager as any).newSession({ parentSession: currentSessionFile });
-		} catch (err) {
-			handoffTimestamp = null;
-			ctx.ui.notify(
-				`Session switch failed: ${err instanceof Error ? err.message : String(err)}. Compacting instead.`,
-				"warning",
-			);
-			return;
-		}
-
-		// Activate markers for input hook expansion, then set editor text
-		if (fileOps) activeFileMarkers = fileOps.expansions;
-		ctx.ui.setEditorText(prompt);
-		ctx.ui.notify("Handoff ready — edit if needed, press Enter to send", "info");
-
-		return { cancel: true };
 	});
 
 	// ── /handoff command ─────────────────────────────────────────────────────
